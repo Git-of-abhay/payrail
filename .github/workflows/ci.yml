@@ -42,14 +42,7 @@ jobs:
       - run: python -m pip install -r requirements.txt
 
       - name: Create test schema
-        run: |
-          psql -c "
-          CREATE TABLE accounts (
-              account_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-              name TEXT NOT NULL,
-              balance BIGINT NOT NULL CHECK (balance >= 0)
-          );
-          "
+        run: psql -f schema.sql
 
       - name: Run PayRail tests
-        run: python -m pytest tests/test_payments.py -q
+        run: python -m pytest tests -q
