@@ -4,7 +4,6 @@ import os
 import re
 import time
 
-import psycopg
 from flask import Flask, jsonify, render_template, request
 
 import webhooks
@@ -17,15 +16,11 @@ MAX_NAME = 64
 KEY_PATTERN = re.compile(r"^[A-Za-z0-9_\-]{8,64}$")
 
 
-def get_connection():
-    # Read the settings on every call so tests (and deployments) can point at another database.
-    return psycopg.connect(
-        dbname=os.getenv("PGDATABASE"),
-        user=os.getenv("PGUSER"),
-        password=os.getenv("PGPASSWORD"),
-        host=os.getenv("PGHOST"),
-        port=os.getenv("PGPORT"),
-    )
+import db
+from cache import ReplayCache
+
+get_connection = db.connection   # pooled; see db.py
+cache = ReplayCache()            # optional replay cache (PAYRAIL_CACHE=host:port); see cache.py
 
 
 def fail(message, status=400):
@@ -144,6 +139,14 @@ def payment():
     if key is not None and not KEY_PATTERN.match(key):
         return fail("Idempotency-Key must be 8 to 64 letters, digits, dashes or underscores")
 
+    if key is not None and cache.enabled:
+        known = cache.get(key)     # a hit means this payment already committed; no database work needed
+        if known is not None:
+            if known["hash"] != request_hash(sender, receiver, amount):
+                return fail("this Idempotency-Key was already used for a different payment", 422)
+            return jsonify({"status": "success", "message": "payment successful", "payment_id": known["payment_id"],
+                            "replayed": True, "cached": True, "etime": (time.perf_counter() - start) * 1000}), 200
+
     try:
         # The connection context manager commits on success and rolls back on any exception, then closes it.
         with get_connection() as conn:
@@ -153,6 +156,8 @@ def payment():
                     execute_transfer(cursor, sender, receiver, amount)
                     # Same transaction as the money movement: the event exists if and only if the payment does.
                     webhooks.enqueue_payment_event(cursor, payment_id, sender, receiver, amount)
+    except db.PoolTimeout:
+        return fail("service is busy, please retry", 503)
     except KeyReuseError:
         return fail("this Idempotency-Key was already used for a different payment", 422)
     except TransferError as error:
@@ -160,6 +165,9 @@ def payment():
     except Exception as error:
         print("Payment error:", error)
         return fail("payment failed", 500)
+
+    if key is not None and cache.enabled:
+        cache.set(key, request_hash(sender, receiver, amount), payment_id)   # only after the commit above
 
     return jsonify({
         "status": "success",

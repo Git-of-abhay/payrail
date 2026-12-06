@@ -15,12 +15,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 MAX_ATTEMPTS = 6
 BACKOFF_SECONDS = 30  # delay before retry n is 30 * 2^(n-1): 30s, 1m, 2m, 4m, 8m
 LEASE_SECONDS = 60    # a claimed event is invisible to other workers for this long
 TIMEOUT_SECONDS = 5
+DELIVERY_THREADS = 16   # events are sent in parallel; receivers order them with the event_id in the body (see README)
 TOLERANCE_SECONDS = 300  # receivers should reject signatures older than this (replay protection)
 EVENT_PAYMENT_SUCCEEDED = "payment.succeeded"
 
@@ -123,12 +125,14 @@ def _post(url, secret, event_id, event_type, body):
         return False, type(error).__name__
 
 
-def deliver_pending(connect, limit=20, now=None):
+def deliver_pending(connect, limit=200, now=None):
     """Deliver due events once. Returns {'delivered': n, 'retry': n, 'failed': n}.
 
     Events are claimed with a short lease (so two workers never send the same event at once and no database lock is
-    held during the slow HTTP call), delivered, then marked delivered or rescheduled. After MAX_ATTEMPTS an event is
-    marked 'failed' and kept for inspection.
+    held during the slow HTTP calls), delivered IN PARALLEL by a small thread pool, then marked delivered or rescheduled.
+    Parallel delivery is what lets one worker keep up with thousands of payments a minute; the price is that events can
+    arrive out of order, so every body carries `event_id` (strictly increasing in creation order) and receivers must ignore
+    an event older than one they have already applied. After MAX_ATTEMPTS an event is marked 'failed' and kept.
     """
     now = now or datetime.now(timezone.utc)
     counts = {"delivered": 0, "retry": 0, "failed": 0}
@@ -148,8 +152,9 @@ def deliver_pending(connect, limit=20, now=None):
         )
         claimed = cursor.fetchall()
 
-    for event_id, attempts, event_type, payload, url, secret in claimed:
-        body = json.dumps(payload, separators=(",", ":")).encode()
+    def deliver(row):
+        event_id, attempts, event_type, payload, url, secret = row
+        body = json.dumps({**payload, "event_id": event_id}, separators=(",", ":")).encode()
         problem = check_url(url)
         ok, detail = (False, problem) if problem else _post(url, secret, event_id, event_type, body)
         attempts += 1
@@ -159,18 +164,19 @@ def deliver_pending(connect, limit=20, now=None):
                     "UPDATE webhook_events SET status='delivered', attempts=%s, delivered_at=%s, last_error=NULL WHERE event_id=%s;",
                     (attempts, now, event_id),
                 )
-                counts["delivered"] += 1
-            elif attempts >= MAX_ATTEMPTS:
-                cursor.execute(
-                    "UPDATE webhook_events SET status='failed', attempts=%s, last_error=%s WHERE event_id=%s;",
-                    (attempts, detail, event_id),
-                )
-                counts["failed"] += 1
-            else:
-                delay = BACKOFF_SECONDS * 2 ** (attempts - 1)
-                cursor.execute(
-                    "UPDATE webhook_events SET attempts=%s, last_error=%s, next_attempt_at=%s WHERE event_id=%s;",
-                    (attempts, detail, now + timedelta(seconds=delay), event_id),
-                )
-                counts["retry"] += 1
+                return "delivered"
+            if attempts >= MAX_ATTEMPTS:
+                cursor.execute("UPDATE webhook_events SET status='failed', attempts=%s, last_error=%s WHERE event_id=%s;", (attempts, detail, event_id))
+                return "failed"
+            delay = BACKOFF_SECONDS * 2 ** (attempts - 1)
+            cursor.execute(
+                "UPDATE webhook_events SET attempts=%s, last_error=%s, next_attempt_at=%s WHERE event_id=%s;",
+                (attempts, detail, now + timedelta(seconds=delay), event_id),
+            )
+            return "retry"
+
+    if claimed:
+        with ThreadPoolExecutor(max_workers=min(DELIVERY_THREADS, len(claimed))) as pool:
+            for outcome in pool.map(deliver, claimed):
+                counts[outcome] += 1
     return counts

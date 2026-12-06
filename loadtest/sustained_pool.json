@@ -1,0 +1,32 @@
+{
+ "hardware": "Intel i5-1235U, 12 threads, 16 GB, local Postgres and server on one machine",
+ "seconds_per_level": 10.0,
+ "accounts": 200,
+ "scenarios": [
+  {
+   "name": "sustained 10000/min to ONE receiver for 60s (open loop)",
+   "target_per_minute": 10000,
+   "requests": 10000,
+   "achieved_per_minute": 10000,
+   "statuses": {
+    "200": 10000
+   },
+   "p50_ms": 5.1,
+   "p95_ms": 6.3,
+   "p99_ms": 7.9,
+   "max_ms": 15.2,
+   "money_conserved": true,
+   "lowest_balance": 9981403,
+   "ledger_rows": 10000,
+   "webhook_events": 10000,
+   "delivered": 10000,
+   "failed": 0,
+   "events_received": 10000,
+   "duplicate_deliveries": 0,
+   "bad_signatures": 0,
+   "every_payment_notified": true,
+   "seconds_to_deliver_all_webhooks_after_load_ended": 2.0
+  }
+ ],
+ "frontend_home_page_ok": 20
+}

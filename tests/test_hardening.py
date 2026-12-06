@@ -99,3 +99,15 @@ def test_many_payments_drain_exactly_the_balance_and_no_more():
     assert codes.count(200) == 100  # 100,000 / 1,000
     assert codes.count(400) == 50
     assert balances() == {"abhay": 0, "rahul": 200000}
+
+
+def test_a_pool_that_is_exhausted_answers_503_instead_of_hanging(monkeypatch):
+    import db
+    monkeypatch.setattr(server_module(), "get_connection", lambda: (_ for _ in ()).throw(db.PoolTimeout("pool busy")))
+    r = pay()
+    assert r.status_code == 503 and r.get_json()["status"] == "failed"
+
+
+def server_module():
+    import server
+    return server

@@ -11,4 +11,6 @@ if __name__ == "__main__":
         counts = webhooks.deliver_pending(get_connection)
         if any(counts.values()):
             print("webhook deliveries:", counts, flush=True)
+            if counts["delivered"]:
+                continue          # there may be more waiting: go again at once instead of sleeping
         time.sleep(POLL_SECONDS)

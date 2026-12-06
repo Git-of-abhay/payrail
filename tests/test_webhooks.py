@@ -246,3 +246,14 @@ def test_two_workers_never_send_the_same_event_twice(receiver):
     [t.join() for t in threads]
     assert sum(r["delivered"] for r in results) == 1
     assert len(receiver.seen) == 1
+
+
+def test_parallel_delivery_sends_every_event_once_with_increasing_ids(receiver):
+    register(receiver.url)
+    for i in range(60):
+        assert pay(amount=1 + i).status_code == 200
+    result = webhooks.deliver_pending(get_connection, limit=200)
+    assert result == {"delivered": 60, "retry": 0, "failed": 0}
+    ids = sorted(json.loads(body)["event_id"] for _, body in receiver.seen)
+    assert ids == sorted(set(ids)) and len(ids) == 60       # each event arrived exactly once
+    assert ids == list(range(ids[0], ids[0] + 60))          # and ids are consecutive, so a receiver can order and de-duplicate them
