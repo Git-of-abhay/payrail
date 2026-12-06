@@ -76,6 +76,12 @@ Before the connection pool and parallel delivery, the worker delivered only abou
 
 
 
+## Trade-offs chosen
+- **Parallel webhook delivery with `event_id` ordering**: fast, but events can arrive out of order and, rarely, twice; receivers must de-duplicate by `event_id` and handle each distinct event whatever order it arrives in.
+- **Connection pool** (`PAYRAIL_POOL_MAX`, default 10 per process): much faster than a connection per request; a busy pool answers 503 "retry" instead of queueing forever.
+- **Optional replay cache** (`PAYRAIL_CACHE=host:port`, works with Mini-Redis): answers retries without the database. It is written only after the database commit and any cache failure falls back to the database, so it can never decide whether money moves.
+- **Optional deferred credits** (`PAYRAIL_DEFERRED_CREDITS=1`, off by default) (`PAYRAIL_DEFERRED_CREDITS=1`): receiver balances are folded in batches. Measured to give **no gain** on this machine (the ceiling is the same), so it is off by default.
+
 ## Delivery guarantee and remaining limits
 - **Webhooks are at-least-once, by design.** A worker that crashes after sending but before recording the result will send that event again, so receivers must de-duplicate by `event_id`. In the load runs after the lease was lengthened no event was delivered twice; the rule still stands for crashes.
 - **Single machine measured.** The load-test numbers are from one laptop running everything, up to 1,000 payments a second.
