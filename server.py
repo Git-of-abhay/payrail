@@ -1,4 +1,6 @@
+import hashlib
 import os
+import re
 import time
 
 import psycopg
@@ -9,6 +11,7 @@ app.config["MAX_CONTENT_LENGTH"] = 16 * 1024  # a payment request is tiny; refus
 
 MAX_AMOUNT = 10**9  # paise (Rs 1 crore): a hard ceiling so a typo or abuse cannot move absurd sums
 MAX_NAME = 64
+KEY_PATTERN = re.compile(r"^[A-Za-z0-9_\-]{8,64}$")
 
 
 def get_connection():
@@ -87,6 +90,40 @@ def execute_transfer(cursor, sender, receiver, amount):
     cursor.execute("UPDATE accounts SET balance = balance + %s WHERE account_id = %s;", (amount, receiver_id))
 
 
+class KeyReuseError(Exception):
+    """The same Idempotency-Key was sent with a different payment."""
+
+
+def request_hash(sender, receiver, amount):
+    return hashlib.sha256(f"{sender}|{receiver}|{amount}".encode()).hexdigest()
+
+
+def record_payment(cursor, key, sender, receiver, amount):
+    """Insert the ledger row first. Returns (payment_id, replayed).
+
+    With a key, a second request waits on the unique index until the first commits, then sees the conflict and
+    gets the ORIGINAL result back instead of moving money again. That is what makes retries safe.
+    """
+    digest = request_hash(sender, receiver, amount)
+    cursor.execute(
+        """
+        INSERT INTO payments (idempotency_key, request_hash, sender, receiver, amount)
+        VALUES (%s, %s, %s, %s, %s)
+        ON CONFLICT (idempotency_key) DO NOTHING
+        RETURNING payment_id;
+        """,
+        (key, digest, sender, receiver, amount),
+    )
+    row = cursor.fetchone()
+    if row:
+        return row[0], False
+    cursor.execute("SELECT payment_id, request_hash FROM payments WHERE idempotency_key = %s;", (key,))
+    payment_id, stored = cursor.fetchone()
+    if stored != digest:
+        raise KeyReuseError()
+    return payment_id, True
+
+
 @app.route("/")
 def home():
     return render_template("index.html")
@@ -100,11 +137,19 @@ def payment():
     if error:
         return fail(error)
 
+    key = request.headers.get("Idempotency-Key")
+    if key is not None and not KEY_PATTERN.match(key):
+        return fail("Idempotency-Key must be 8 to 64 letters, digits, dashes or underscores")
+
     try:
         # The connection context manager commits on success and rolls back on any exception, then closes it.
         with get_connection() as conn:
             with conn.cursor() as cursor:
-                execute_transfer(cursor, sender, receiver, amount)
+                payment_id, replayed = record_payment(cursor, key, sender, receiver, amount)
+                if not replayed:
+                    execute_transfer(cursor, sender, receiver, amount)
+    except KeyReuseError:
+        return fail("this Idempotency-Key was already used for a different payment", 422)
     except TransferError as error:
         return fail(str(error))
     except Exception as error:
@@ -114,6 +159,8 @@ def payment():
     return jsonify({
         "status": "success",
         "message": "payment successful",
+        "payment_id": payment_id,
+        "replayed": replayed,
         "etime": (time.perf_counter() - start) * 1000,
     }), 200
 

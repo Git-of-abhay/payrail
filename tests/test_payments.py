@@ -48,7 +48,7 @@ def reset_database():
     cursor = conn.cursor()
 
     cursor.execute(
-        "TRUNCATE accounts RESTART IDENTITY;"
+        "TRUNCATE accounts, payments RESTART IDENTITY;"
     )
 
     cursor.execute(
