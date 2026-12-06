@@ -15,3 +15,28 @@ CREATE TABLE IF NOT EXISTS payments (
     amount          BIGINT      NOT NULL CHECK (amount > 0),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Webhooks: merchants register an endpoint; each successful payment queues one event per active endpoint.
+CREATE TABLE IF NOT EXISTS webhook_endpoints (
+    endpoint_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    url         TEXT        NOT NULL,
+    secret      TEXT        NOT NULL,
+    active      BOOLEAN     NOT NULL DEFAULT TRUE,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- The outbox. Rows are written in the SAME transaction as the payment, so an event exists if and only if the payment does.
+CREATE TABLE IF NOT EXISTS webhook_events (
+    event_id        BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    payment_id      BIGINT      NOT NULL REFERENCES payments (payment_id),
+    endpoint_id     BIGINT      NOT NULL REFERENCES webhook_endpoints (endpoint_id),
+    event_type      TEXT        NOT NULL,
+    payload         JSONB       NOT NULL,
+    status          TEXT        NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'failed')),
+    attempts        INTEGER     NOT NULL DEFAULT 0,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_error      TEXT,
+    delivered_at    TIMESTAMPTZ,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_due ON webhook_events (next_attempt_at) WHERE status = 'pending';

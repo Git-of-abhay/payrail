@@ -25,7 +25,7 @@ def one(query):
 @pytest.fixture(autouse=True)
 def fresh():
     with conn() as c, c.cursor() as cur:
-        cur.execute("TRUNCATE accounts, payments RESTART IDENTITY;")
+        cur.execute("TRUNCATE accounts, payments, webhook_events, webhook_endpoints RESTART IDENTITY;")
         cur.execute("INSERT INTO accounts (name, balance) VALUES ('abhay', 100000), ('rahul', 100000);")
 
 

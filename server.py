@@ -1,10 +1,13 @@
 import hashlib
+import hmac
 import os
 import re
 import time
 
 import psycopg
 from flask import Flask, jsonify, render_template, request
+
+import webhooks
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024  # a payment request is tiny; refuse anything bigger
@@ -148,6 +151,8 @@ def payment():
                 payment_id, replayed = record_payment(cursor, key, sender, receiver, amount)
                 if not replayed:
                     execute_transfer(cursor, sender, receiver, amount)
+                    # Same transaction as the money movement: the event exists if and only if the payment does.
+                    webhooks.enqueue_payment_event(cursor, payment_id, sender, receiver, amount)
     except KeyReuseError:
         return fail("this Idempotency-Key was already used for a different payment", 422)
     except TransferError as error:
@@ -163,6 +168,64 @@ def payment():
         "replayed": replayed,
         "etime": (time.perf_counter() - start) * 1000,
     }), 200
+
+
+MAX_ENDPOINTS = 10
+
+
+def admin_only():
+    """Webhook management needs the operator token. If none is configured the feature is off, not open."""
+    token = os.getenv("PAYRAIL_ADMIN_TOKEN")
+    if not token:
+        return fail("webhook management is not configured", 503)
+    given = request.headers.get("Authorization", "")
+    if not hmac.compare_digest(given.encode(), f"Bearer {token}".encode()):
+        return fail("unauthorised", 401)
+    return None
+
+
+@app.route("/webhooks", methods=["POST"])
+def create_webhook():
+    denied = admin_only()
+    if denied:
+        return denied
+    data = request.get_json(silent=True)
+    url = data.get("url") if isinstance(data, dict) else None
+    problem = webhooks.check_url(url)
+    if problem:
+        return fail(problem)
+    secret = webhooks.new_secret()
+    with get_connection() as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT COUNT(*) FROM webhook_endpoints WHERE active;")
+        if cursor.fetchone()[0] >= MAX_ENDPOINTS:
+            return fail("too many active webhook endpoints", 409)
+        cursor.execute("INSERT INTO webhook_endpoints (url, secret) VALUES (%s, %s) RETURNING endpoint_id;", (url, secret))
+        endpoint_id = cursor.fetchone()[0]
+    # The secret is returned this once and never listed again, like an API key.
+    return jsonify({"status": "success", "endpoint_id": endpoint_id, "url": url, "secret": secret}), 201
+
+
+@app.route("/webhooks", methods=["GET"])
+def list_webhooks():
+    denied = admin_only()
+    if denied:
+        return denied
+    with get_connection() as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT endpoint_id, url, active, created_at FROM webhook_endpoints ORDER BY endpoint_id;")
+        rows = [{"endpoint_id": i, "url": u, "active": a, "created_at": c.isoformat()} for i, u, a, c in cursor.fetchall()]
+    return jsonify({"status": "success", "endpoints": rows})
+
+
+@app.route("/webhooks/<int:endpoint_id>", methods=["DELETE"])
+def disable_webhook(endpoint_id):
+    denied = admin_only()
+    if denied:
+        return denied
+    with get_connection() as conn, conn.cursor() as cursor:
+        cursor.execute("UPDATE webhook_endpoints SET active = FALSE WHERE endpoint_id = %s RETURNING endpoint_id;", (endpoint_id,))
+        if cursor.fetchone() is None:
+            return fail("endpoint not found", 404)
+    return jsonify({"status": "success"})
 
 
 @app.errorhandler(413)
