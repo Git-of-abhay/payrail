@@ -6,15 +6,14 @@ Receivers verify the `X-PayRail-Signature` header with `verify_signature` (HMAC-
 """
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import os
 import secrets
 import socket
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -57,34 +56,43 @@ def verify_signature(secret, header, body, tolerance=TOLERANCE_SECONDS, now=None
 
 # ------------------------------------------------------------------ URL safety
 
-def check_url(url):
-    """Return an error message, or None if the URL is acceptable as a webhook target.
+def resolve_target(url):
+    """Validate a webhook URL and resolve it ONCE. Returns (error, parsed_url, port, ip).
 
-    Webhook URLs are supplied by clients and the server calls them, so an unchecked URL could make PayRail
-    probe its own network (SSRF). Allow only https to public addresses unless the operator opts in for local testing.
+    The caller must connect to the returned `ip`, never to the hostname again. Checking one DNS answer and then letting the
+    HTTP library resolve the name a second time would let a hostile DNS server answer with a public address for the check
+    and a private one for the connection (DNS rebinding).
     """
     allow_private = os.getenv("PAYRAIL_ALLOW_PRIVATE_URLS") == "1"
     if not isinstance(url, str) or len(url) > 500:
-        return "url must be text of at most 500 characters"
+        return "url must be text of at most 500 characters", None, None, None
     try:
         parsed = urllib.parse.urlsplit(url)
         port = parsed.port
     except ValueError:
-        return "url is not valid"
+        return "url is not valid", None, None, None
     if parsed.scheme not in ("https", "http") or (parsed.scheme == "http" and not allow_private):
-        return "url must start with https://"
+        return "url must start with https://", None, None, None
     if not parsed.hostname or parsed.username or parsed.password:
-        return "url must have a host and no embedded credentials"
+        return "url must have a host and no embedded credentials", None, None, None
+    port = port or (443 if parsed.scheme == "https" else 80)
     try:
-        addresses = {info[4][0] for info in socket.getaddrinfo(parsed.hostname, port or 443, proto=socket.IPPROTO_TCP)}
+        addresses = [info[4][0] for info in socket.getaddrinfo(parsed.hostname, port, proto=socket.IPPROTO_TCP)]
     except OSError:
-        return "host could not be resolved"
+        return "host could not be resolved", None, None, None
+    if not addresses:
+        return "host could not be resolved", None, None, None
     if not allow_private:
         for address in addresses:
             ip = ipaddress.ip_address(address)
             if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
-                return "url must point to a public address"
-    return None
+                return "url must point to a public address", None, None, None
+    return None, parsed, port, addresses[0]
+
+
+def check_url(url):
+    """Return an error message, or None if the URL is acceptable as a webhook target (used when registering)."""
+    return resolve_target(url)[0]
 
 
 # ---------------------------------------------------------------------- outbox
@@ -104,28 +112,44 @@ def enqueue_payment_event(cursor, payment_id, sender, receiver, amount):
     )
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):  # a redirect could hop to an internal address after our URL check
-        return None
+class _PinnedHTTPS(http.client.HTTPSConnection):
+    """HTTPS to a fixed IP address while still verifying the certificate for, and sending SNI for, the hostname."""
 
+    def __init__(self, ip, port, hostname, timeout):
+        super().__init__(hostname, port, timeout=timeout)
+        self._ip = ip
 
-_opener = urllib.request.build_opener(_NoRedirect)
+    def connect(self):
+        sock = socket.create_connection((self._ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
 def _post(url, secret, event_id, event_type, body):
-    request = urllib.request.Request(url, data=body, method="POST", headers={
+    problem, parsed, port, ip = resolve_target(url)    # the ONE resolution: we connect to this address, not to the name
+    if problem:
+        return False, problem
+    path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    headers = {
         "Content-Type": "application/json",
         "User-Agent": "PayRail-Webhooks/1",
         "X-PayRail-Event": event_type,
         "X-PayRail-Delivery": str(event_id),
         "X-PayRail-Signature": sign(secret, body),
-    })
+    }
     try:
-        with _opener.open(request, timeout=TIMEOUT_SECONDS) as response:
+        if parsed.scheme == "https":
+            conn = _PinnedHTTPS(ip, port, parsed.hostname, TIMEOUT_SECONDS)
+        else:                                          # plain http is only possible with PAYRAIL_ALLOW_PRIVATE_URLS=1 (local testing)
+            conn = http.client.HTTPConnection(ip, port, timeout=TIMEOUT_SECONDS)
+            headers["Host"] = parsed.netloc
+        try:
+            conn.request("POST", path, body=body, headers=headers)   # http.client never follows redirects
+            response = conn.getresponse()
+            response.read(1024)
             return 200 <= response.status < 300, f"HTTP {response.status}"
-    except urllib.error.HTTPError as error:
-        return False, f"HTTP {error.code}"
-    except Exception as error:  # timeouts, refused connections, DNS failures
+        finally:
+            conn.close()
+    except Exception as error:  # timeouts, refused connections, TLS failures
         return False, type(error).__name__
 
 
@@ -160,8 +184,7 @@ def deliver_pending(connect, limit=200, now=None):
     def deliver(row):
         event_id, attempts, event_type, payload, url, secret = row
         body = json.dumps({**payload, "event_id": event_id}, separators=(",", ":")).encode()
-        problem = check_url(url)
-        ok, detail = (False, problem) if problem else _post(url, secret, event_id, event_type, body)
+        ok, detail = _post(url, secret, event_id, event_type, body)
         attempts += 1
         with connect() as conn, conn.cursor() as cursor:
             if ok:

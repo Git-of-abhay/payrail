@@ -5,6 +5,18 @@ CREATE TABLE IF NOT EXISTS accounts (
     balance    BIGINT NOT NULL CHECK (balance >= 0)
 );
 
+-- Upgrade for databases created before account names were unique: add the constraint if it is missing, but refuse (loudly) if
+-- duplicate names exist, instead of discarding or merging anyone's money.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'accounts'::regclass AND contype = 'u') THEN
+        IF EXISTS (SELECT 1 FROM accounts GROUP BY name HAVING COUNT(*) > 1) THEN
+            RAISE EXCEPTION 'accounts has duplicate names; resolve them by hand, then run schema.sql again';
+        END IF;
+        ALTER TABLE accounts ADD CONSTRAINT accounts_name_key UNIQUE (name);
+    END IF;
+END $$;
+
 -- One row per successful payment. idempotency_key (optional, unique) lets a client safely retry a request.
 CREATE TABLE IF NOT EXISTS payments (
     payment_id      BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
