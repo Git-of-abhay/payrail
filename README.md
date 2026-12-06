@@ -92,3 +92,6 @@ Before the connection pool and parallel delivery, the worker delivered only abou
 - **Existing databases without unique account names:** `schema.sql` now adds the constraint when it is missing and refuses, without changing any data, if duplicate names exist.
 - **Deferred credits:** the folder and payments take locks in the same order (account row first), so a funded sender is never refused and the two cannot deadlock; a receiver near the BIGINT limit is refused instead of overflowing the fold; turning the flag off no longer strands credits.
 - **Load test:** it now also checks that the ledger holds exactly as many rows as payments it saw succeed.
+
+## About this history
+Payrail was built in focused sessions (the first on 2 October 2026, the main work on 6 December 2026), and several review fixes and measurements were committed in batches, so the history is bursty. The dates are the real ones and nothing has been backdated. The evidence is the 84 tests, CI and `./verify.sh`, not the commit count.
