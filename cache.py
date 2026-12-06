@@ -32,6 +32,8 @@ class ReplayCache:
         if address:
             host, _, port = address.rpartition(":")
             self.address = (host or "127.0.0.1", int(port))
+        # Two Payrail databases sharing one cache must not answer each other's retries: namespace the keys.
+        self.prefix = b"payrail:" + os.getenv("PAYRAIL_CACHE_NAMESPACE", os.getenv("PGDATABASE", "default")).encode() + b":idem:"
         self.local = threading.local()
         self.down_until = 0.0
         self.hits = self.misses = self.errors = 0
@@ -88,7 +90,7 @@ class ReplayCache:
 
     def get(self, key):
         """{'hash':..., 'payment_id':...} for a committed payment, or None. Never raises."""
-        raw = self._guarded(lambda: self._call(b"GET", b"payrail:idem:" + key.encode()))
+        raw = self._guarded(lambda: self._call(b"GET", self.prefix + key.encode()))
         if raw is None:
             self.misses += 1
             return None
@@ -105,4 +107,4 @@ class ReplayCache:
     def set(self, key, digest, payment_id):
         """Remember a COMMITTED payment. Never raises."""
         payload = json.dumps({"hash": digest, "payment_id": payment_id}).encode()
-        self._guarded(lambda: self._call(b"SET", b"payrail:idem:" + key.encode(), payload, b"EX", TTL_SECONDS))
+        self._guarded(lambda: self._call(b"SET", self.prefix + key.encode(), payload, b"EX", TTL_SECONDS))

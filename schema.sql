@@ -49,3 +49,4 @@ CREATE TABLE IF NOT EXISTS pending_credits (
     account_id BIGINT NOT NULL,   -- accounts are never deleted, so no foreign key (it would also block TRUNCATE in tests)
     amount     BIGINT NOT NULL CHECK (amount > 0)
 );
+CREATE INDEX IF NOT EXISTS pending_credits_account ON pending_credits (account_id);

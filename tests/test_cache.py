@@ -81,7 +81,7 @@ def pay(key, amount=100):
 def test_the_first_request_is_stored_in_the_cache_after_it_commits(fake):
     r = pay("cache-key-1")
     assert r.status_code == 200 and r.get_json()["replayed"] is False
-    stored = json.loads(fake.data[b"payrail:idem:cache-key-1"])
+    stored = json.loads(fake.data[server.cache.prefix + b"cache-key-1"])
     assert stored["payment_id"] == r.get_json()["payment_id"]
 
 

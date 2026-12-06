@@ -25,10 +25,15 @@ def fold_loop():
 
 
 if __name__ == "__main__":
-    if DEFERRED:
-        threading.Thread(target=fold_loop, daemon=True).start()
+    # Always run the folder (cheap when nothing is pending): turning DEFERRED off must not strand credits that are already committed.
+    threading.Thread(target=fold_loop, daemon=True).start()
     while True:
-        counts = webhooks.deliver_pending(get_connection)
+        try:
+            counts = webhooks.deliver_pending(get_connection)
+        except Exception as exc:      # PostgreSQL briefly down, a pool timeout: log and keep the worker alive
+            print("delivery loop error, retrying:", exc, flush=True)
+            time.sleep(POLL_SECONDS)
+            continue
         if any(counts.values()):
             print("webhook deliveries:", counts, flush=True)
             if counts["delivered"]:

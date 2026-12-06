@@ -40,6 +40,9 @@ def pg(dbname=None, autocommit=False):
 
 def reset():
     admin = pg("postgres", autocommit=True)
+    exists = admin.execute("SELECT 1 FROM pg_database WHERE datname = %s", (DB,)).fetchone()
+    if exists and DB != "payrail_load_db" and os.environ.get("LOAD_ALLOW_RESET") != "1":
+        sys.exit(f"refusing to drop the existing database {DB!r}; the load test erases it. Use the default name or set LOAD_ALLOW_RESET=1.")
     admin.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
     admin.execute(f"CREATE DATABASE {DB}")
     admin.close()
@@ -134,11 +137,14 @@ def retry_storm(s, rnd):
     key = "storm-" + uuid.uuid4().hex
     out = []
     def one():
-        out.append(requests.post(f"{BASE}/payments", json=body, headers={"Idempotency-Key": key}, timeout=30).status_code)
+        try:
+            out.append(requests.post(f"{BASE}/payments", json=body, headers={"Idempotency-Key": key}, timeout=30).status_code)
+        except Exception:
+            out.append("exception")      # a failed send must count as a failure, not vanish
     ts = [threading.Thread(target=one) for _ in range(3)]
     [t.start() for t in ts]
     [t.join() for t in ts]
-    return 200 if set(out) == {200} else "mixed:" + ",".join(map(str, sorted(out)))
+    return 200 if out == [200, 200, 200] else "mixed:" + ",".join(map(str, sorted(out)))
 
 
 def sustained(receiver_name, per_minute, seconds, workers=40):

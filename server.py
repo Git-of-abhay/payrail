@@ -1,4 +1,5 @@
 import hashlib
+import json
 import hmac
 import os
 import re
@@ -155,7 +156,8 @@ class KeyReuseError(Exception):
 
 
 def request_hash(sender, receiver, amount):
-    return hashlib.sha256(f"{sender}|{receiver}|{amount}".encode()).hexdigest()
+    # JSON, not "a|b|c": an account name containing the separator must not make two different payments hash the same
+    return hashlib.sha256(json.dumps([sender, receiver, amount], separators=(",", ":")).encode()).hexdigest()
 
 
 def record_payment(cursor, key, sender, receiver, amount):
@@ -266,6 +268,7 @@ def create_webhook():
         return fail(problem)
     secret = webhooks.new_secret()
     with get_connection() as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT pg_advisory_xact_lock(7002);")     # serialise registrations so the limit holds under concurrency
         cursor.execute("SELECT COUNT(*) FROM webhook_endpoints WHERE active;")
         if cursor.fetchone()[0] >= MAX_ENDPOINTS:
             return fail("too many active webhook endpoints", 409)

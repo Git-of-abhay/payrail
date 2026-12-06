@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 
 MAX_ATTEMPTS = 6
 BACKOFF_SECONDS = 30  # delay before retry n is 30 * 2^(n-1): 30s, 1m, 2m, 4m, 8m
-LEASE_SECONDS = 60    # a claimed event is invisible to other workers for this long
+LEASE_SECONDS = 180   # a claimed event is invisible to other workers for this long
 TIMEOUT_SECONDS = 5
 DELIVERY_THREADS = 16   # events are sent in parallel; receivers order them with the event_id in the body (see README)
 TOLERANCE_SECONDS = 300  # receivers should reject signatures older than this (replay protection)
@@ -52,7 +52,7 @@ def verify_signature(secret, header, body, tolerance=TOLERANCE_SECONDS, now=None
     if abs(now - timestamp) > tolerance:
         return False
     expected = hmac.new(secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, given)  # constant-time: no timing leak about how many characters matched
+    return hmac.compare_digest(expected.encode(), given.encode())  # constant-time: no timing leak about how many characters matched
 
 
 # ------------------------------------------------------------------ URL safety
@@ -66,13 +66,17 @@ def check_url(url):
     allow_private = os.getenv("PAYRAIL_ALLOW_PRIVATE_URLS") == "1"
     if not isinstance(url, str) or len(url) > 500:
         return "url must be text of at most 500 characters"
-    parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return "url is not valid"
     if parsed.scheme not in ("https", "http") or (parsed.scheme == "http" and not allow_private):
         return "url must start with https://"
     if not parsed.hostname or parsed.username or parsed.password:
         return "url must have a host and no embedded credentials"
     try:
-        addresses = {info[4][0] for info in socket.getaddrinfo(parsed.hostname, parsed.port or 443, proto=socket.IPPROTO_TCP)}
+        addresses = {info[4][0] for info in socket.getaddrinfo(parsed.hostname, port or 443, proto=socket.IPPROTO_TCP)}
     except OSError:
         return "host could not be resolved"
     if not allow_private:
@@ -131,8 +135,8 @@ def deliver_pending(connect, limit=200, now=None):
     Events are claimed with a short lease (so two workers never send the same event at once and no database lock is
     held during the slow HTTP calls), delivered IN PARALLEL by a small thread pool, then marked delivered or rescheduled.
     Parallel delivery is what lets one worker keep up with thousands of payments a minute; the price is that events can
-    arrive out of order, so every body carries `event_id` (strictly increasing in creation order) and receivers must ignore
-    an event older than one they have already applied. After MAX_ATTEMPTS an event is marked 'failed' and kept.
+    arrive out of order, so every body carries `event_id` (strictly increasing in creation order) and receivers must de-duplicate by `event_id` (never discard an event just because a higher id arrived first; each is a different payment). Only an id
+    already seen is skipped. After MAX_ATTEMPTS an event is marked 'failed' and kept.
     """
     now = now or datetime.now(timezone.utc)
     counts = {"delivered": 0, "retry": 0, "failed": 0}
@@ -142,9 +146,10 @@ def deliver_pending(connect, limit=200, now=None):
             UPDATE webhook_events e SET next_attempt_at = %s
             FROM webhook_endpoints w
             WHERE e.event_id IN (
-                SELECT event_id FROM webhook_events
-                WHERE status = 'pending' AND next_attempt_at <= %s
-                ORDER BY next_attempt_at LIMIT %s FOR UPDATE SKIP LOCKED
+                SELECT e2.event_id FROM webhook_events e2
+                JOIN webhook_endpoints w2 ON w2.endpoint_id = e2.endpoint_id
+                WHERE e2.status = 'pending' AND w2.active AND e2.next_attempt_at <= %s
+                ORDER BY e2.next_attempt_at LIMIT %s FOR UPDATE OF e2 SKIP LOCKED
             ) AND w.endpoint_id = e.endpoint_id
             RETURNING e.event_id, e.attempts, e.event_type, e.payload, w.url, w.secret;
             """,
