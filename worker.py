@@ -1,12 +1,32 @@
-"""Delivers queued webhook events. Run it next to the web server:  python worker.py"""
+"""Background jobs. Run it next to the web server:  python worker.py
+
+  * delivers queued webhook events
+  * when PAYRAIL_DEFERRED_CREDITS=1, folds pending credits into balances about every 100 ms
+"""
+import threading
 import time
 
 import webhooks
-from server import get_connection
+from server import DEFERRED, fold_credits, get_connection
 
 POLL_SECONDS = 2
+FOLD_SECONDS = 0.1
+
+
+def fold_loop():
+    while True:
+        try:
+            merged = fold_credits(get_connection)
+        except Exception as exc:        # a failed fold changes nothing (one transaction); try again
+            print("fold failed:", exc, flush=True)
+            merged = 0
+        if not merged:
+            time.sleep(FOLD_SECONDS)
+
 
 if __name__ == "__main__":
+    if DEFERRED:
+        threading.Thread(target=fold_loop, daemon=True).start()
     while True:
         counts = webhooks.deliver_pending(get_connection)
         if any(counts.values()):

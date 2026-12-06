@@ -57,7 +57,69 @@ class TransferError(Exception):
     """A business-rule failure (not a crash): the caller gets a 400 with this message."""
 
 
+DEFERRED = os.getenv("PAYRAIL_DEFERRED_CREDITS") == "1"
+
+
+def execute_deferred(cursor, sender, receiver, amount):
+    """Hot-receiver path: lock only the SENDER, record the receiver's credit as an insert.
+
+    The sender's own pending credits are folded in first (SKIP LOCKED, so this never waits on the folder and cannot deadlock
+    with it; credits the folder holds are simply counted a moment later, which can only make the balance look lower, never
+    let money be overspent). The receiver's balance is correct once fold_credits has run, normally within a fraction of a second.
+    """
+    cursor.execute("SELECT account_id, balance FROM accounts WHERE name = %s FOR UPDATE;", (sender,))
+    row = cursor.fetchone()
+    if row is None:
+        raise TransferError("sender not found")
+    sender_id, balance = row
+    cursor.execute("SELECT account_id FROM accounts WHERE name = %s;", (receiver,))
+    target = cursor.fetchone()
+    if target is None:
+        raise TransferError("receiver not found")
+    cursor.execute(
+        """
+        WITH mine AS (
+            DELETE FROM pending_credits WHERE credit_id IN
+                (SELECT credit_id FROM pending_credits WHERE account_id = %s FOR UPDATE SKIP LOCKED)
+            RETURNING amount
+        ) SELECT COALESCE(SUM(amount), 0) FROM mine;
+        """,
+        (sender_id,),
+    )
+    balance += cursor.fetchone()[0]
+    if balance < amount:
+        # keep the folded credits: they were deleted above, so write the balance back before refusing
+        cursor.execute("UPDATE accounts SET balance = %s WHERE account_id = %s;", (balance, sender_id))
+        raise TransferError("insufficient balance")
+    cursor.execute("UPDATE accounts SET balance = %s WHERE account_id = %s;", (balance - amount, sender_id))
+    cursor.execute("INSERT INTO pending_credits (account_id, amount) VALUES (%s, %s);", (target[0], amount))
+
+
+def fold_credits(connect, limit=5000):
+    """Merge up to `limit` pending credits into balances, one UPDATE per account. Returns how many credits were merged."""
+    with connect() as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT pg_try_advisory_xact_lock(7001);")    # one folder at a time: two could update accounts in different orders and deadlock
+        if not cursor.fetchone()[0]:
+            return 0
+        cursor.execute(
+            """
+            WITH taken AS (
+                DELETE FROM pending_credits WHERE credit_id IN
+                    (SELECT credit_id FROM pending_credits ORDER BY credit_id LIMIT %s FOR UPDATE SKIP LOCKED)
+                RETURNING account_id, amount
+            ), sums AS (SELECT account_id, SUM(amount) AS total, COUNT(*) AS n FROM taken GROUP BY account_id),
+            applied AS (
+                UPDATE accounts a SET balance = a.balance + sums.total FROM sums WHERE a.account_id = sums.account_id RETURNING sums.n
+            ) SELECT COALESCE(SUM(n), 0) FROM applied;
+            """,
+            (limit,),
+        )
+        return int(cursor.fetchone()[0])
+
+
 def execute_transfer(cursor, sender, receiver, amount):
+    if DEFERRED:
+        return execute_deferred(cursor, sender, receiver, amount)
     # Lock BOTH rows, always in account_id order. Two payments going opposite ways (A to B and B to A)
     # would otherwise each hold one lock and wait for the other: a deadlock. A fixed order makes that impossible.
     cursor.execute(

@@ -40,3 +40,12 @@ CREATE TABLE IF NOT EXISTS webhook_events (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_webhook_due ON webhook_events (next_attempt_at) WHERE status = 'pending';
+
+-- Deferred credits (opt-in, PAYRAIL_DEFERRED_CREDITS=1): a payment inserts a credit here instead of updating the receiver's
+-- balance row, so many payments to one receiver do not queue on one row lock. fold_credits() merges them into balances in batches.
+-- Money is conserved as: SUM(accounts.balance) + SUM(pending_credits.amount).
+CREATE TABLE IF NOT EXISTS pending_credits (
+    credit_id  BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    account_id BIGINT NOT NULL,   -- accounts are never deleted, so no foreign key (it would also block TRUNCATE in tests)
+    amount     BIGINT NOT NULL CHECK (amount > 0)
+);

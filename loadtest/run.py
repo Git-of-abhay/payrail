@@ -191,7 +191,7 @@ def checks(receiver, label):
                 break
         time.sleep(1)
     with pg() as c, c.cursor() as cur:
-        cur.execute("SELECT SUM(balance), MIN(balance) FROM accounts")
+        cur.execute("SELECT SUM(balance) + COALESCE((SELECT SUM(amount) FROM pending_credits), 0), MIN(balance) FROM accounts")
         total, lowest = cur.fetchone()
         cur.execute("SELECT COUNT(*) FROM payments")
         payments = cur.fetchone()[0]
