@@ -1,0 +1,33 @@
+{
+ "hardware": "",
+ "seconds_per_level": 10.0,
+ "accounts": 200,
+ "scenarios": [
+  {
+   "name": "sustained 30000/min to ONE receiver for 30s (open loop)",
+   "target_per_minute": 30000,
+   "requests": 15000,
+   "achieved_per_minute": 29999,
+   "statuses": {
+    "200": 15000
+   },
+   "p50_ms": 3.4,
+   "p95_ms": 5.9,
+   "p99_ms": 9.3,
+   "max_ms": 47.9,
+   "money_conserved": true,
+   "lowest_balance": 9974824,
+   "ledger_rows": 15000,
+   "webhook_events": 15000,
+   "delivered": 15000,
+   "failed": 0,
+   "events_received": 15000,
+   "duplicate_deliveries": 0,
+   "bad_signatures": 0,
+   "ledger_matches_successful_requests": true,
+   "every_payment_notified": true,
+   "seconds_to_deliver_all_webhooks_after_load_ended": 31.3
+  }
+ ],
+ "frontend_home_page_ok": 20
+}
