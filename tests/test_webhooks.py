@@ -254,7 +254,11 @@ def test_parallel_delivery_sends_every_event_once_with_increasing_ids(receiver):
     for i in range(60):
         assert pay(amount=1 + i).status_code == 200
     result = webhooks.deliver_pending(get_connection, limit=200)
-    assert result == {"delivered": 60, "retry": 0, "failed": 0}
+    if result != {"delivered": 60, "retry": 0, "failed": 0}:
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT status, attempts, last_error, COUNT(*) FROM webhook_events GROUP BY 1,2,3")
+            detail = cur.fetchall()
+        raise AssertionError(f"result={result} events={detail}")
     ids = sorted(json.loads(body)["event_id"] for _, body in receiver.seen)
     assert ids == sorted(set(ids)) and len(ids) == 60       # each event arrived exactly once
     assert ids == list(range(ids[0], ids[0] + 60))          # and ids are consecutive, so a receiver can order and de-duplicate them
