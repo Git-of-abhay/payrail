@@ -84,6 +84,9 @@ class Receiver:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
 
+SUCCESS_TOTAL = 0   # logical payments the test saw succeed so far; the ledger must end up with exactly this many rows
+
+
 def percentile(values, p):
     values = sorted(values)
     return values[min(len(values) - 1, int(len(values) * p))] if values else 0.0
@@ -210,11 +213,13 @@ def checks(receiver, label):
     return {
         "money_conserved": total == ACCOUNTS * START_BALANCE, "lowest_balance": int(lowest), "ledger_rows": payments,
         "webhook_events": events, "delivered": delivered, "failed": failed, "events_received": got, "duplicate_deliveries": dupes, "bad_signatures": bad,
+        "ledger_matches_successful_requests": payments == SUCCESS_TOTAL,
         "every_payment_notified": events == payments and delivered == events and got == events,
     }
 
 
 def main():
+    global SUCCESS_TOTAL
     reset()
     env = {**os.environ, "PGDATABASE": DB, "PAYRAIL_ADMIN_TOKEN": ADMIN, "PAYRAIL_ALLOW_PRIVATE_URLS": "1"}
     procs = [
@@ -250,6 +255,7 @@ def main():
                    "requests": len(lat), "achieved_per_minute": round(len(lat) / wall * 60), "statuses": {str(k): v for k, v in sorted(statuses.items(), key=lambda kv: str(kv[0]))},
                    "p50_ms": round(statistics.median(lat), 1), "p95_ms": round(percentile(lat, .95), 1), "p99_ms": round(percentile(lat, .99), 1), "max_ms": round(max(lat), 1)}
             drain_start = time.time()
+            SUCCESS_TOTAL += statuses.get(200, 0)
             res.update(checks(receiver, "sustained"))
             res["seconds_to_deliver_all_webhooks_after_load_ended"] = round(time.time() - drain_start, 1)
             report["scenarios"].append(res)
@@ -259,6 +265,7 @@ def main():
             total = len(lat)
             res = {"name": name, "users": users, "requests": total, "rps": round(total / wall, 1), "statuses": {str(k): v for k, v in sorted(statuses.items(), key=lambda kv: str(kv[0]))},
                    "p50_ms": round(statistics.median(lat), 1), "p95_ms": round(percentile(lat, .95), 1), "p99_ms": round(percentile(lat, .99), 1), "max_ms": round(max(lat), 1)}
+            SUCCESS_TOTAL += statuses.get(200, 0)     # a storm's three sends are ONE logical payment, and it counts as 200 only if all three were
             res.update(checks(receiver, name))
             report["scenarios"].append(res)
             print(json.dumps(res), flush=True)

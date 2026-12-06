@@ -1,0 +1,33 @@
+{
+ "hardware": "Intel i5-1235U, 12 threads, 16 GB, local",
+ "seconds_per_level": 10.0,
+ "accounts": 200,
+ "scenarios": [
+  {
+   "name": "sustained 120000/min to ONE receiver for 30s (open loop)",
+   "target_per_minute": 120000,
+   "requests": 60000,
+   "achieved_per_minute": 53481,
+   "statuses": {
+    "200": 60000
+   },
+   "p50_ms": 16506.2,
+   "p95_ms": 35552.8,
+   "p99_ms": 36976.7,
+   "max_ms": 37332.4,
+   "money_conserved": true,
+   "lowest_balance": 9911679,
+   "ledger_rows": 60000,
+   "webhook_events": 60000,
+   "delivered": 60000,
+   "failed": 0,
+   "events_received": 60000,
+   "duplicate_deliveries": 0,
+   "bad_signatures": 0,
+   "ledger_matches_successful_requests": true,
+   "every_payment_notified": true,
+   "seconds_to_deliver_all_webhooks_after_load_ended": 41.6
+  }
+ ],
+ "frontend_home_page_ok": 20
+}

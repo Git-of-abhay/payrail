@@ -61,53 +61,51 @@ class TransferError(Exception):
 DEFERRED = os.getenv("PAYRAIL_DEFERRED_CREDITS") == "1"
 
 
+CAPACITY = 2**62     # a receiver this full is refused, so folding credits can never overflow the BIGINT balance column
+
+
 def execute_deferred(cursor, sender, receiver, amount):
     """Hot-receiver path: lock only the SENDER, record the receiver's credit as an insert.
 
-    The sender's own pending credits are folded in first (SKIP LOCKED, so this never waits on the folder and cannot deadlock
-    with it; credits the folder holds are simply counted a moment later, which can only make the balance look lower, never
-    let money be overspent). The receiver's balance is correct once fold_credits has run, normally within a fraction of a second.
+    Lock order is always account row FIRST, then credit rows. The folder follows the same order (it locks the account rows
+    before touching their credits), so the two can never wait on each other in a cycle, and the sender can safely fold in ALL
+    of its own pending credits and see an exact balance. The receiver's balance is correct once fold_credits has run,
+    normally within a fraction of a second.
     """
     cursor.execute("SELECT account_id, balance FROM accounts WHERE name = %s FOR UPDATE;", (sender,))
     row = cursor.fetchone()
     if row is None:
         raise TransferError("sender not found")
     sender_id, balance = row
-    cursor.execute("SELECT account_id FROM accounts WHERE name = %s;", (receiver,))
+    cursor.execute("SELECT account_id, balance FROM accounts WHERE name = %s;", (receiver,))
     target = cursor.fetchone()
     if target is None:
         raise TransferError("receiver not found")
-    cursor.execute(
-        """
-        WITH mine AS (
-            DELETE FROM pending_credits WHERE credit_id IN
-                (SELECT credit_id FROM pending_credits WHERE account_id = %s FOR UPDATE SKIP LOCKED)
-            RETURNING amount
-        ) SELECT COALESCE(SUM(amount), 0) FROM mine;
-        """,
-        (sender_id,),
-    )
+    if target[1] >= CAPACITY:
+        raise TransferError("receiver cannot accept more funds")
+    cursor.execute("WITH mine AS (DELETE FROM pending_credits WHERE account_id = %s RETURNING amount) SELECT COALESCE(SUM(amount), 0) FROM mine;", (sender_id,))
     balance += cursor.fetchone()[0]
     if balance < amount:
-        # keep the folded credits: they were deleted above, so write the balance back before refusing
-        cursor.execute("UPDATE accounts SET balance = %s WHERE account_id = %s;", (balance, sender_id))
-        raise TransferError("insufficient balance")
+        raise TransferError("insufficient balance")      # the transaction rolls back, so the folded credits go back too
     cursor.execute("UPDATE accounts SET balance = %s WHERE account_id = %s;", (balance - amount, sender_id))
     cursor.execute("INSERT INTO pending_credits (account_id, amount) VALUES (%s, %s);", (target[0], amount))
 
 
 def fold_credits(connect, limit=5000):
-    """Merge up to `limit` pending credits into balances, one UPDATE per account. Returns how many credits were merged."""
+    """Merge up to `limit` accounts' pending credits into their balances. Returns how many credits were merged."""
     with connect() as conn, conn.cursor() as cursor:
-        cursor.execute("SELECT pg_try_advisory_xact_lock(7001);")    # one folder at a time: two could update accounts in different orders and deadlock
+        cursor.execute("SELECT pg_try_advisory_xact_lock(7001);")    # one folder at a time
         if not cursor.fetchone()[0]:
             return 0
+        # Lock the account rows first, in id order (the same order payments use), THEN take their credits.
         cursor.execute(
             """
-            WITH taken AS (
-                DELETE FROM pending_credits WHERE credit_id IN
-                    (SELECT credit_id FROM pending_credits ORDER BY credit_id LIMIT %s FOR UPDATE SKIP LOCKED)
-                RETURNING account_id, amount
+            WITH targets AS (
+                SELECT a.account_id FROM accounts a
+                WHERE a.account_id IN (SELECT DISTINCT account_id FROM pending_credits)
+                ORDER BY a.account_id LIMIT %s FOR UPDATE
+            ), taken AS (
+                DELETE FROM pending_credits WHERE account_id IN (SELECT account_id FROM targets) RETURNING account_id, amount
             ), sums AS (SELECT account_id, SUM(amount) AS total, COUNT(*) AS n FROM taken GROUP BY account_id),
             applied AS (
                 UPDATE accounts a SET balance = a.balance + sums.total FROM sums WHERE a.account_id = sums.account_id RETURNING sums.n
